@@ -619,7 +619,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-          APP_BUILD_NUMBER: ${{ github.run_number }}
+          APP_BUILD_NUMBER: ${{ env.APP_BUILD_NUMBER }}
         run: |
           set -euo pipefail
           APP_VERSION="$(awk '/^version:/ {gsub(/\\047/, "", $2); split($2, v, "+"); print v[1]; exit}' pubspec.yaml)"
@@ -636,7 +636,7 @@ jobs:
           with open("release/latest.json", "w", encoding="utf-8") as file:
               json.dump(manifest, file)
           PY
-          cp app/build/app/outputs/flutter-apk/app-release.apk release/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk release/app-release.apk
           if ! gh release view "$TAG" --repo spiderbyte2016-cmd/desire-portals-updates >/dev/null 2>&1; then
             gh release create "$TAG" --repo spiderbyte2016-cmd/desire-portals-updates --title "Desire Portals $APP_VERSION (build $APP_BUILD_NUMBER)" \
               --notes "Desire Portals Android update. Build $APP_BUILD_NUMBER." --latest
