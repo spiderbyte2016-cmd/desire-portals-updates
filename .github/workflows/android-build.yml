@@ -1,0 +1,646 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out private source repository
+        uses: actions/checkout@v4
+        with:
+          repository: spiderbyte2016-cmd/desire-portals-
+          ref: feature/firebase-cloud-messaging
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: app
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Calculate next app build number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG="$(gh release list --repo spiderbyte2016-cmd/desire-portals-updates --limit 1 --json tagName --jq '.[0].tagName // "v319"')"
+          CURRENT="${LATEST_TAG#v}"
+          APP_BUILD_NUMBER="$((CURRENT + 1))"
+          echo "APP_BUILD_NUMBER=$APP_BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "Next Desire Portals build: $APP_BUILD_NUMBER"
+
+      - name: Generate Android project files with fixed app identity
+        run: flutter create . --platforms=android --project-name desire_portals --org com.example
+
+      - name: Add native lock-screen wallpaper and gallery bridge
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/kotlin/com/example/desire_portals
+          cat > android/app/src/main/kotlin/com/example/desire_portals/MainActivity.kt <<'KOTLIN'
+          package com.example.desire_portals
+          
+          import android.app.WallpaperManager
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.graphics.BitmapFactory
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import androidx.core.content.FileProvider
+          import java.io.File
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          
+          class MainActivity : FlutterActivity() {
+              private val channelName = "desire_portals/native_media"
+          
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "desire_portals/app_updates").setMethodCallHandler { call, result ->
+                      if (call.method != "installApk") {
+                          result.notImplemented()
+                      } else {
+                          try {
+                              val path = call.argument<String>("path")
+                                  ?: throw IllegalArgumentException("Missing APK path")
+                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                                  !packageManager.canRequestPackageInstalls()) {
+                                  startActivity(Intent(
+                                      Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                      Uri.parse("package:$packageName")
+                                  ))
+                                  result.success(false)
+                              } else {
+                                  val downloadedApk = File(path)
+                                  if (!downloadedApk.exists()) throw IllegalStateException("Downloaded APK not found")
+                                  // FileProvider's cache-path covers cacheDir, not codeCacheDir.
+                                  // Copy the downloaded APK into cacheDir before creating its installer URI.
+                                  val apk = File(cacheDir, downloadedApk.name)
+                                  if (downloadedApk.canonicalFile != apk.canonicalFile) {
+                                      downloadedApk.copyTo(apk, overwrite = true)
+                                  }
+                                  val apkUri = FileProvider.getUriForFile(
+                                      this, "$packageName.fileprovider", apk
+                                  )
+                                  val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                                      setDataAndType(apkUri, "application/vnd.android.package-archive")
+                                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  }
+                                  startActivity(installIntent)
+                                  result.success(true)
+                              }
+                          } catch (error: Exception) {
+                              result.error("APK_INSTALL_ERROR", error.message, null)
+                          }
+                      }
+                  }
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
+                      try {
+                          val bytes = call.argument<ByteArray>("bytes")
+                          when (call.method) {
+                              "setLockScreenWallpaper" -> {
+                                  if (bytes == null) { result.error("NO_IMAGE", "Image data is missing.", null); return@setMethodCallHandler }
+                                  val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                  if (bitmap == null) { result.error("BAD_IMAGE", "Could not decode the drawing.", null); return@setMethodCallHandler }
+                                  WallpaperManager.getInstance(applicationContext).setBitmap(
+                                      bitmap, null, true, WallpaperManager.FLAG_LOCK
+                                  )
+                                  bitmap.recycle()
+                                  result.success(true)
+                              }
+                              "saveGalleryImage" -> {
+                                  if (bytes == null) { result.error("NO_IMAGE", "Image data is missing.", null); return@setMethodCallHandler }
+                                  val filename = call.argument<String>("filename") ?: "desire_portals.png"
+                                  val values = ContentValues().apply {
+                                      put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                                      put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                          put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Desire Portals")
+                                          put(MediaStore.Images.Media.IS_PENDING, 1)
+                                      }
+                                  }
+                                  val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                                      ?: throw IllegalStateException("Could not create gallery image.")
+                                  contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                                      ?: throw IllegalStateException("Could not write gallery image.")
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                      val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                                      contentResolver.update(uri, ready, null, null)
+                                  }
+                                  result.success(uri.toString())
+                              }
+                              else -> result.notImplemented()
+                          }
+                      } catch (error: Exception) {
+                          result.error("NATIVE_MEDIA_ERROR", error.message, null)
+                      }
+                  }
+              }
+          }
+          
+          KOTLIN
+
+          cat > android/app/src/main/kotlin/com/example/desire_portals/PortalFirebaseMessagingService.kt <<'KOTLIN'
+          package com.example.desire_portals
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.WallpaperManager
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.*
+          import android.os.Build
+          import android.util.Log
+          import androidx.core.app.NotificationCompat
+          import com.google.firebase.messaging.FirebaseMessagingService
+          import com.google.firebase.messaging.RemoteMessage
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class PortalFirebaseMessagingService : FirebaseMessagingService() {
+              override fun onMessageReceived(message: RemoteMessage) {
+                  super.onMessageReceived(message)
+                  val data = message.data
+                  if (data["type"] != "portal_message") return
+                  try {
+                      val endpoint = data["wallpaper_endpoint"] ?: error("Missing wallpaper endpoint")
+                      val messageId = data["wallpaper_message_id"] ?: error("Missing portal message ID")
+                      val token = data["wallpaper_token"] ?: error("Missing wallpaper authorization")
+                      val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                          requestMethod = "GET"
+                          connectTimeout = 12000
+                          readTimeout = 12000
+                          setRequestProperty("apikey", data["wallpaper_apikey"] ?: "")
+                          setRequestProperty("X-Portal-Message-Id", messageId)
+                          setRequestProperty("X-Portal-Wallpaper-Token", token)
+                      }
+                      val response = connection.inputStream.bufferedReader().use { it.readText() }
+                      connection.disconnect()
+                      val drawing = JSONObject(response)
+                      archiveLocally(drawing)
+                      applyDrawing(drawing)
+                      showPortalNotification(
+                          data["title"] ?: "A portal is glowing for you ✨",
+                          data["body"] ?: "Your person sent a new lock-screen drawing.",
+                          messageId
+                      )
+                  } catch (error: Exception) {
+                      Log.e("DesirePortals", "Automatic lock-screen update failed", error)
+                      showPortalNotification(
+                          "Your portal is waiting 💗",
+                          "Open Desire Portals to refresh the latest drawing.",
+                          data["wallpaper_message_id"] ?: System.currentTimeMillis().toString()
+                      )
+                  }
+              }
+
+              private fun applyDrawing(message: JSONObject) {
+                  val width = 1080
+                  val height = 2400
+                  val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(bitmap)
+                  val background = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      shader = LinearGradient(0f, 0f, 0f, height.toFloat(),
+                          intArrayOf(Color.rgb(16, 8, 23), Color.rgb(37, 18, 44), Color.rgb(16, 8, 23)),
+                          null, Shader.TileMode.CLAMP)
+                  }
+                  canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), background)
+                  val aura = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      shader = RadialGradient(540f, 1050f, 520f,
+                          intArrayOf(0x665F2D78, 0x005F2D78), null, Shader.TileMode.CLAMP)
+                  }
+                  canvas.drawCircle(540f, 1050f, 520f, aura)
+
+                  val strokes = message.optJSONArray("strokes") ?: JSONArray()
+                  for (i in 0 until strokes.length()) {
+                      val stroke = strokes.optJSONObject(i) ?: continue
+                      val points = stroke.optJSONArray("points") ?: continue
+                      if (points.length() == 0) continue
+                      val color = stroke.optLong("color", 0xFFFFD6E8).toInt()
+                      val lineWidth = (stroke.optDouble("width", 4.0) * 3.6).toFloat()
+                      val path = Path()
+                      val first = points.optJSONArray(0) ?: continue
+                      path.moveTo(first.optDouble(0).toFloat() * width, first.optDouble(1).toFloat() * height)
+                      for (j in 1 until points.length()) {
+                          val point = points.optJSONArray(j) ?: continue
+                          path.lineTo(point.optDouble(0).toFloat() * width, point.optDouble(1).toFloat() * height)
+                      }
+                      val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          this.color = color
+                          alpha = 95
+                          style = Paint.Style.STROKE
+                          strokeWidth = lineWidth * 3.2f
+                          strokeCap = Paint.Cap.ROUND
+                          strokeJoin = Paint.Join.ROUND
+                          maskFilter = BlurMaskFilter(18f, BlurMaskFilter.Blur.NORMAL)
+                      }
+                      val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          this.color = color
+                          style = Paint.Style.STROKE
+                          strokeWidth = lineWidth
+                          strokeCap = Paint.Cap.ROUND
+                          strokeJoin = Paint.Join.ROUND
+                      }
+                      canvas.drawPath(path, glow)
+                      canvas.drawPath(path, ink)
+                      if (points.length() == 1) {
+                          canvas.drawCircle(first.optDouble(0).toFloat() * width,
+                              first.optDouble(1).toFloat() * height, lineWidth / 2f, ink)
+                      }
+                  }
+
+                  val note = message.optString("note", "").trim()
+                  if (note.isNotEmpty()) {
+                      val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          color = Color.rgb(247, 232, 243)
+                          textSize = 52f
+                          textAlign = Paint.Align.CENTER
+                          setShadowLayer(18f, 0f, 0f, 0xAAE58BAF.toInt())
+                      }
+                      val words = note.split(Regex("\\s+"))
+                      val lines = mutableListOf<String>()
+                      var line = ""
+                      for (word in words) {
+                          val candidate = if (line.isEmpty()) word else "$line $word"
+                          if (paint.measureText(candidate) > 900f && line.isNotEmpty()) {
+                              lines.add(line)
+                              line = word
+                          } else line = candidate
+                      }
+                      if (line.isNotEmpty()) lines.add(line)
+                      val visible = lines.takeLast(3)
+                      val startY = height - 180f - (visible.size - 1) * 64f
+                      visible.forEachIndexed { index, text ->
+                          canvas.drawText(text, width / 2f, startY + index * 64f, paint)
+                      }
+                  }
+
+                  WallpaperManager.getInstance(applicationContext).setBitmap(
+                      bitmap, null, true, WallpaperManager.FLAG_LOCK
+                  )
+                  bitmap.recycle()
+              }
+
+              private fun archiveLocally(message: JSONObject) {
+                  val recipientId = message.optString("recipient_id")
+                  if (recipientId.isEmpty()) return
+                  val preferences = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                  val key = "flutter.portal_received_archive_$recipientId"
+                  val old = JSONArray(preferences.getString(key, "[]") ?: "[]")
+                  val id = message.optString("id")
+                  for (index in 0 until old.length()) {
+                      if (old.optJSONObject(index)?.optString("id") == id) return
+                  }
+                  val updated = JSONArray().apply { put(message) }
+                  for (index in 0 until old.length()) {
+                      if (updated.length() >= 60) break
+                      updated.put(old.getJSONObject(index))
+                  }
+                  preferences.edit().putString(key, updated.toString()).apply()
+              }
+
+              private fun showPortalNotification(title: String, body: String, id: String) {
+                  val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  val channelId = "desire_portals_updates"
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                      manager.getNotificationChannel(channelId) == null) {
+                      manager.createNotificationChannel(NotificationChannel(
+                          channelId, "Desire Portals updates", NotificationManager.IMPORTANCE_HIGH
+                      ))
+                  }
+                  val launch = packageManager.getLaunchIntentForPackage(packageName)
+                  val pending = launch?.let {
+                      PendingIntent.getActivity(this, 0, it,
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  }
+                  val notification = NotificationCompat.Builder(this, channelId)
+                      .setSmallIcon(applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info)
+                      .setContentTitle(title)
+                      .setContentText(body)
+                      .setAutoCancel(true)
+                      .setPriority(NotificationCompat.PRIORITY_HIGH)
+                      .setContentIntent(pending)
+                      .build()
+                  manager.notify(id.hashCode(), notification)
+              }
+          }
+          KOTLIN
+
+      - name: Configure Firebase Google Services plugin and notification channel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          settings = Path("android/settings.gradle.kts")
+          source = settings.read_text()
+          plugin = '    id("com.google.gms.google-services") version "4.4.2" apply false\n'
+          if 'com.google.gms.google-services' not in source:
+              marker = "plugins {"
+              if marker not in source:
+                  raise SystemExit("Could not find plugins block in settings.gradle.kts")
+              source = source.replace(marker, marker + "\n" + plugin.rstrip(), 1)
+              settings.write_text(source)
+
+          app_gradle = Path("android/app/build.gradle.kts")
+          source = app_gradle.read_text()
+          plugin_line = '    id("com.google.gms.google-services")\n'
+          if 'com.google.gms.google-services' not in source:
+              marker = "plugins {"
+              if marker not in source:
+                  raise SystemExit("Could not find plugins block in app/build.gradle.kts")
+              source = source.replace(marker, marker + "\n" + plugin_line.rstrip(), 1)
+          firebase_dependency = '    implementation("com.google.firebase:firebase-messaging:24.1.2")'
+          core_dependency = '    implementation("androidx.core:core-ktx:1.15.0")'
+          if "com.google.firebase:firebase-messaging" not in source:
+              marker = "dependencies {"
+              if marker not in source:
+                  source = source.rstrip() + "\n\ndependencies {\n" + firebase_dependency + "\n" + core_dependency + "\n}\n"
+              else:
+                  source = source.replace(marker, marker + "\n" + firebase_dependency + "\n" + core_dependency, 1)
+          app_gradle.write_text(source)
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          source = manifest.read_text()
+          if 'xmlns:tools=' not in source:
+              source = source.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
+          flutter_service = '''        <service android:name="io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService" tools:node="remove" />
+              <service android:name=".PortalFirebaseMessagingService" android:exported="false">
+                  <intent-filter><action android:name="com.google.firebase.MESSAGING_EVENT" /></intent-filter>
+              </service>
+          '''
+          if "PortalFirebaseMessagingService" not in source:
+              source = source.replace("    </application>", flutter_service + "    </application>", 1)
+          permission = '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+          if "android.permission.POST_NOTIFICATIONS" not in source:
+              source = source.replace("    <application", permission + "    <application", 1)
+          wallpaper_permission = '    <uses-permission android:name="android.permission.SET_WALLPAPER" />\n'
+          if "android.permission.SET_WALLPAPER" not in source:
+              source = source.replace("    <application", wallpaper_permission + "    <application", 1)
+          metadata = ('        <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" '
+                      'android:value="desire_portals_updates" />\n')
+          if "com.google.firebase.messaging.default_notification_channel_id" not in source:
+              source = source.replace("    </application>", metadata + "    </application>", 1)
+          manifest.write_text(source)
+          PY
+          test -f android/app/google-services.json
+          grep -q '"package_name": "com.example.desire_portals"' android/app/google-services.json
+
+      - name: Configure Android APK installer access
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/res/xml
+          cat > android/app/src/main/res/xml/portal_file_paths.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="update_cache" path="." />
+              <cache-path name="update_code_cache" path="../code_cache/" />
+          </paths>
+          XML
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          source = manifest.read_text()
+          permission = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
+          if "android.permission.REQUEST_INSTALL_PACKAGES" not in source:
+              marker = "    <application"
+              source = source.replace(marker, permission + marker, 1)
+          provider = """        <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/portal_file_paths" />
+                  </provider>
+          """
+          if "androidx.core.content.FileProvider" not in source:
+              source = source.replace("    </application>", provider + "    </application>", 1)
+          manifest.write_text(source)
+          PY
+
+      - name: Enable core library desugaring for notifications
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          app_gradle = Path("android/app/build.gradle.kts")
+          source = app_gradle.read_text()
+          compile_options = """    compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_1_8
+                  targetCompatibility = JavaVersion.VERSION_1_8
+                  isCoreLibraryDesugaringEnabled = true
+              }
+
+          """
+          if "isCoreLibraryDesugaringEnabled = true" not in source:
+              marker = "android {"
+              if marker not in source:
+                  raise SystemExit("Could not find android block for desugaring")
+              source = source.replace(marker, marker + "\n" + compile_options, 1)
+          dependency = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n'
+          if "coreLibraryDesugaring(" not in source:
+              marker = "dependencies {"
+              if marker in source:
+                  source = source.replace(marker, marker + "\n" + dependency, 1)
+              else:
+                  source = source.rstrip() + "\n\ndependencies {\n" + dependency + "}\n"
+          app_gradle.write_text(source)
+          print("Core library desugaring enabled.")
+          PY
+
+      - name: Ensure internet permission in release manifest
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          source = manifest.read_text()
+          permission = '    <uses-permission android:name="android.permission.INTERNET" />\n'
+          if "android.permission.INTERNET" not in source:
+              source = source.replace("<manifest", "<manifest", 1)
+              marker = "    <application"
+              if marker not in source:
+                  raise SystemExit("Could not find application tag in Android manifest")
+              source = source.replace(marker, permission + marker, 1)
+              manifest.write_text(source)
+          print("Release INTERNET permission is present.")
+          PY
+
+      - name: Configure persistent Android release signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in SIGNING_KEYSTORE_BASE64 SIGNING_KEY_ALIAS SIGNING_STORE_PASSWORD SIGNING_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+          mkdir -p android/app
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > android/app/desire-portals-release.jks
+          cat > android/key.properties <<EOF
+          storePassword=$SIGNING_STORE_PASSWORD
+          keyPassword=$SIGNING_KEY_PASSWORD
+          keyAlias=$SIGNING_KEY_ALIAS
+          storeFile=desire-portals-release.jks
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+
+          app_gradle = Path("android/app/build.gradle.kts")
+          if app_gradle.exists():
+              source = app_gradle.read_text()
+              imports = "import java.io.FileInputStream\nimport java.util.Properties\n\n"
+              loader = (
+                  "val signingProperties = Properties()\n"
+                  "val signingPropertiesFile = rootProject.file(\"key.properties\")\n"
+                  "signingProperties.load(FileInputStream(signingPropertiesFile))\n\n"
+              )
+              if "val signingProperties = Properties()" not in source:
+                  source = imports + source
+                  source = source.replace("android {", loader + "android {", 1)
+              signing = (
+                  "    signingConfigs {\n"
+                  "        create(\"release\") {\n"
+                  "            keyAlias = signingProperties[\"keyAlias\"] as String\n"
+                  "            keyPassword = signingProperties[\"keyPassword\"] as String\n"
+                  "            storeFile = file(signingProperties[\"storeFile\"] as String)\n"
+                  "            storePassword = signingProperties[\"storePassword\"] as String\n"
+                  "        }\n"
+                  "    }\n"
+              )
+              if "create(\"release\")" not in source:
+                  source = source.replace("    buildTypes {", signing + "    buildTypes {", 1)
+              source = source.replace(
+                  'signingConfig = signingConfigs.getByName("debug")',
+                  'signingConfig = signingConfigs.getByName("release")'
+              )
+              if 'signingConfig = signingConfigs.getByName("release")' not in source:
+                  raise SystemExit("Could not configure release signing in build.gradle.kts")
+              app_gradle.write_text(source)
+          else:
+              app_gradle = Path("android/app/build.gradle")
+              if not app_gradle.exists():
+                  raise SystemExit("Flutter did not generate an Android app Gradle file")
+              source = app_gradle.read_text()
+              loader = (
+                  "def signingProperties = new Properties()\n"
+                  "def signingPropertiesFile = rootProject.file('key.properties')\n"
+                  "signingProperties.load(new FileInputStream(signingPropertiesFile))\n\n"
+              )
+              if "def signingProperties = new Properties()" not in source:
+                  source = "import java.util.Properties\nimport java.io.FileInputStream\n\n" + source
+                  source = source.replace("android {", loader + "android {", 1)
+              signing = (
+                  "    signingConfigs {\n"
+                  "        release {\n"
+                  "            keyAlias signingProperties['keyAlias']\n"
+                  "            keyPassword signingProperties['keyPassword']\n"
+                  "            storeFile file(signingProperties['storeFile'])\n"
+                  "            storePassword signingProperties['storePassword']\n"
+                  "        }\n"
+                  "    }\n"
+              )
+              if "signingConfigs {" not in source:
+                  source = source.replace("    buildTypes {", signing + "    buildTypes {", 1)
+              source = source.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+              if "signingConfig signingConfigs.release" not in source:
+                  raise SystemExit("Could not configure release signing in build.gradle")
+              app_gradle.write_text(source)
+          print("Persistent release signing configured.")
+          PY
+
+      - name: Verify fixed Android application ID
+        run: |
+          if ! grep -R 'applicationId.*com.example.desire_portals' android/app; then
+            echo "::error::Unexpected Android application ID; refusing to build an incompatible app."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build signed release APK
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+          APP_BUILD_NUMBER: ${{ env.APP_BUILD_NUMBER }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(awk '/^version:/ {gsub(/\047/, "", $2); split($2, v, "+"); print v[1]; exit}' pubspec.yaml)"
+          export APP_VERSION
+          flutter build apk --release --build-number="$APP_BUILD_NUMBER" \
+            --dart-define=APP_BUILD_NUMBER="$APP_BUILD_NUMBER" \
+            --dart-define=APP_VERSION="$APP_VERSION" \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+            --dart-define=SUPABASE_PUBLISHABLE_KEY="$SUPABASE_PUBLISHABLE_KEY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desire-portals-android-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+
+      - name: Publish APK as the latest GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(awk '/^version:/ {gsub(/\\047/, "", $2); split($2, v, "+"); print v[1]; exit}' pubspec.yaml)"
+          TAG="v${APP_BUILD_NUMBER}"
+          export APP_VERSION
+          mkdir -p release
+          python3 - <<'PY'
+          import json, os
+          manifest = {
+              "versionCode": int(os.environ["APP_BUILD_NUMBER"]),
+              "versionName": os.environ["APP_VERSION"],
+              "releaseNotes": "A new Desire Portals update is ready."
+          }
+          with open("release/latest.json", "w", encoding="utf-8") as file:
+              json.dump(manifest, file)
+          PY
+          cp app/build/app/outputs/flutter-apk/app-release.apk release/app-release.apk
+          if ! gh release view "$TAG" --repo spiderbyte2016-cmd/desire-portals-updates >/dev/null 2>&1; then
+            gh release create "$TAG" --repo spiderbyte2016-cmd/desire-portals-updates --title "Desire Portals $APP_VERSION (build $APP_BUILD_NUMBER)" \
+              --notes "Desire Portals Android update. Build $APP_BUILD_NUMBER." --latest
+          fi
+          gh release upload "$TAG" release/app-release.apk release/latest.json --clobber --repo spiderbyte2016-cmd/desire-portals-updates
+          gh release edit "$TAG" --latest --repo spiderbyte2016-cmd/desire-portals-updates
+          echo "Published Desire Portals build $APP_BUILD_NUMBER to GitHub Releases."
