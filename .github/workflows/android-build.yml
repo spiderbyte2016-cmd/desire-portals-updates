@@ -608,6 +608,33 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Raise Android plugin compile SDK to 36
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          cache = Path.home() / ".pub-cache" / "hosted" / "pub.dev"
+          if not cache.exists():
+              raise SystemExit(f"Pub cache not found: {cache}")
+
+          changed = []
+          for gradle in cache.glob("*/android/build.gradle*"):
+              source = gradle.read_text()
+              updated = source
+              updated = re.sub(r"(compileSdkVersion\\s+)\\d+", r"\\g<1>36", updated)
+              updated = re.sub(r"(compileSdk\\s*=\\s*)\\d+", r"\\g<1>36", updated)
+              updated = updated.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 36")
+              updated = updated.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 36")
+              if updated != source:
+                  gradle.write_text(updated)
+                  changed.append(str(gradle))
+          print(f"Raised compile SDK in {len(changed)} Android plugin Gradle files.")
+          for path in changed:
+              print(path)
+          PY
+
       - name: Build signed release APK
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
