@@ -608,6 +608,48 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Generate Desire Portals launcher icon and native splash screen
+        run: |
+          set -euo pipefail
+          dart run flutter_launcher_icons --verbose
+          dart run flutter_native_splash:create
+
+      - name: Verify branded Android launcher icon was generated
+        run: |
+          set -euo pipefail
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ ! -f "$MANIFEST" ]; then
+            echo "::error::AndroidManifest.xml was not generated."
+            exit 1
+          fi
+          if ! grep -Eq 'android:icon="@mipmap/ic_launcher"' "$MANIFEST"; then
+            echo "::error::Android manifest is not configured to use @mipmap/ic_launcher."
+            grep -n 'android:icon' "$MANIFEST" || true
+            exit 1
+          fi
+
+          ICON_COUNT="$(find android/app/src/main/res -type f -path '*/mipmap-*/ic_launcher.png' | wc -l)"
+          if [ "$ICON_COUNT" -lt 5 ]; then
+            echo "::error::Expected at least five generated launcher icon densities; found $ICON_COUNT."
+            find android/app/src/main/res -type f | sort
+            exit 1
+          fi
+          for ICON in $(find android/app/src/main/res -type f -path '*/mipmap-*/ic_launcher.png'); do
+            if [ ! -s "$ICON" ] || [ "$(wc -c < "$ICON")" -lt 10000 ]; then
+              echo "::error::Launcher icon is missing or unexpectedly small: $ICON"
+              exit 1
+            fi
+          done
+          if [ ! -s android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml ]; then
+            echo "::error::Adaptive launcher icon XML was not generated."
+            exit 1
+          fi
+          if [ ! -s android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ]; then
+            echo "::error::Highest-density launcher icon was not generated."
+            exit 1
+          fi
+          echo "Verified $ICON_COUNT generated Desire Portals launcher icon density files."
+
       - name: Raise Android plugin compile SDK to 36
         run: |
           set -euo pipefail
