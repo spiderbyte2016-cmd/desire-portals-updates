@@ -52,6 +52,21 @@ jobs:
       - name: Generate Android project files with fixed app identity
         run: flutter create . --platforms=android --project-name desire_portals --org com.example
 
+      - name: Set Android compile SDK for media picker plugins
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          gradle = Path("android/app/build.gradle.kts")
+          source = gradle.read_text()
+          if "compileSdk = 36" not in source:
+              source = source.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 36")
+              if "compileSdk = 36" not in source:
+                  raise SystemExit("Could not set Android compileSdk to 36")
+              gradle.write_text(source)
+          print("Android compile SDK set to 36 for media picker dependencies.")
+          PY
+
       - name: Add native lock-screen wallpaper and gallery bridge
         run: |
           set -euo pipefail
