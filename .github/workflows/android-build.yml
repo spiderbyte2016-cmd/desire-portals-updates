@@ -268,7 +268,7 @@ jobs:
                       }
                       val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                           this.color = color
-                          alpha = 95
+                          alpha = (Color.alpha(color) * 0.38f).toInt()
                           style = Paint.Style.STROKE
                           strokeWidth = lineWidth * 3.2f
                           strokeCap = Paint.Cap.ROUND
