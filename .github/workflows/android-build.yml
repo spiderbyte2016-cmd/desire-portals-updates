@@ -608,11 +608,10 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Generate Desire Portals launcher icon and native splash screen
+      - name: Generate Desire Portals Android launcher icon
         run: |
           set -euo pipefail
           dart run flutter_launcher_icons --verbose
-          dart run flutter_native_splash:create
 
       - name: Verify branded Android launcher icon was generated
         run: |
