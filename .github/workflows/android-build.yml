@@ -620,11 +620,13 @@ jobs:
               raise SystemExit(f"Pub cache not found: {cache}")
 
           changed = []
-          for gradle in cache.glob("*/android/build.gradle*"):
+          for gradle in cache.rglob("build.gradle*"):
+              if "android" not in gradle.parts:
+                  continue
               source = gradle.read_text()
               updated = source
-              updated = re.sub(r"(compileSdkVersion\s+)\d+", r"\g<1>36", updated)
-              updated = re.sub(r"(compileSdk\s*=\s*)\d+", r"\g<1>36", updated)
+              updated = re.sub(r"\bcompileSdkVersion\s*=?\s*\d+", "compileSdkVersion 36", updated)
+              updated = re.sub(r"\bcompileSdk\s*=?\s*\d+", "compileSdk = 36", updated)
               updated = updated.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 36")
               updated = updated.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 36")
               if updated != source:
@@ -633,6 +635,14 @@ jobs:
           print(f"Raised compile SDK in {len(changed)} Android plugin Gradle files.")
           for path in changed:
               print(path)
+
+          file_picker = next(cache.glob("file_picker-*/android/build.gradle*"), None)
+          if file_picker is None:
+              raise SystemExit("Could not find file_picker Android Gradle file in pub cache.")
+          picker_source = file_picker.read_text()
+          if re.search(r"\bcompileSdk(?:Version)?\s*=?\s*34\b", picker_source):
+              raise SystemExit(f"file_picker compile SDK is still 34: {file_picker}")
+          print(f"Verified file_picker compile SDK configuration in {file_picker}.")
           PY
 
       - name: Build signed release APK
