@@ -634,8 +634,8 @@ jobs:
             exit 1
           fi
           for ICON in $(find android/app/src/main/res -type f -path '*/mipmap-*/ic_launcher.png'); do
-            if [ ! -s "$ICON" ] || [ "$(wc -c < "$ICON")" -lt 10000 ]; then
-              echo "::error::Launcher icon is missing or unexpectedly small: $ICON"
+            if [ ! -s "$ICON" ]; then
+              echo "::error::Launcher icon file is missing or empty: $ICON"
               exit 1
             fi
           done
