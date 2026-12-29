@@ -449,7 +449,7 @@ jobs:
 
           activity = Path("android/app/src/main/kotlin/com/example/desire_portals/MainActivity.kt")
           source = activity.read_text()
-          channel_marker = '                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "desire_portals/app_updates")'
+          channel_marker = 'MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "desire_portals/app_updates")'
           voice_handler = '''                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "desire_portals/voice_foreground").setMethodCallHandler { call, result ->
                       try {
                           when (call.method) {
@@ -473,7 +473,10 @@ jobs:
           if '"desire_portals/voice_foreground"' not in source:
               if channel_marker not in source:
                   raise SystemExit("Could not find MainActivity insertion point for voice method channel")
-              source = source.replace(channel_marker, voice_handler + channel_marker, 1)
+              # Match the MethodChannel call independent of Kotlin indentation.
+              line_start = source.rfind("\\n", 0, source.index(channel_marker)) + 1
+              source = source[:line_start] + voice_handler + "\\n" + source[line_start:]
+
               activity.write_text(source)
 
           service = Path("android/app/src/main/kotlin/com/example/desire_portals/VoiceCallForegroundService.kt")
