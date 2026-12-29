@@ -414,7 +414,7 @@ jobs:
               'android.permission.FOREGROUND_SERVICE_MICROPHONE',
           ]
           for permission_name in voice_permissions:
-              permission_line = f'    <uses-permission android:name="{permission_name}" />\\n'
+              permission_line = f'    <uses-permission android:name="{permission_name}" />\n'
               if permission_name not in source:
                   source = source.replace("    <application", permission_line + "    <application", 1)
           if "android.permission.RECORD_AUDIO" not in source:
