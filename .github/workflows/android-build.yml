@@ -474,8 +474,8 @@ jobs:
               if channel_marker not in source:
                   raise SystemExit("Could not find MainActivity insertion point for voice method channel")
               # Match the MethodChannel call independent of Kotlin indentation.
-              line_start = source.rfind("\\n", 0, source.index(channel_marker)) + 1
-              source = source[:line_start] + voice_handler + "\\n" + source[line_start:]
+              line_start = source.rfind("\n", 0, source.index(channel_marker)) + 1
+              source = source[:line_start] + voice_handler + "\n" + source[line_start:]
 
               activity.write_text(source)
 
