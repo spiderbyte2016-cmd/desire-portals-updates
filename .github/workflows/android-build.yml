@@ -52,6 +52,13 @@ jobs:
       - name: Generate Android project files with fixed app identity
         run: flutter create . --platforms=android --project-name desire_portals --org com.example
 
+      - name: Bundle native Android notification sounds
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/res/raw
+          cp assets/audio/notifications.mp3 android/app/src/main/res/raw/notifications.mp3
+          cp "assets/audio/call ring notification.mp3" android/app/src/main/res/raw/call_ring_notification.mp3
+
       - name: Set Android compile SDK for media picker plugins
         run: |
           set -euo pipefail
