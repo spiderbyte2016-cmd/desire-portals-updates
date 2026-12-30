@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: spiderbyte2016-cmd/desire-portals-
-          ref: feature/firebase-cloud-messaging
+          ref: Desire-Portals-Release
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           path: app
 
